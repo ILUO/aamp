@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {prepareWindowsPackageExecutable} from './windows-package-executable.mjs';
 import {createWindowsProcessSampler} from './windows-process-sampler.mjs';
 import {cleanupWindowsProcesses} from './windows-process-cleanup.mjs';
 import {snapshotOwnedWindowsTrees} from './windows-platform.mjs';
@@ -28,7 +29,6 @@ import {
 import {
   createPackageExecutableLauncher,
   npmExecutableResolverArgs,
-  npmExecutableResolverCommand,
   parseResolvedPackageExecutable,
   prepareRuntimeExecutableEnvironment,
   withExecutableProbeDeadline,
@@ -1635,9 +1635,9 @@ function npmExecArgs(packageSpec, executable, args, cacheDir = NPM_CACHE_DIR) {
   ];
 }
 
-async function runNpmExecCapture(packageSpec, executable, args, options = {}) {
+async function runNpmCapture(args, executable, options) {
   throwIfStopping();
-  const child = spawn(NPM_BIN, [...NPM_ARGS_PREFIX, ...npmExecArgs(packageSpec, executable, args, options.npmCacheDir)], {
+  const child = spawn(NPM_BIN, [...NPM_ARGS_PREFIX, ...args], {
     env: options.env || process.env,
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: process.platform !== 'win32',
@@ -1680,12 +1680,14 @@ const packageExecutableLauncher = createPackageExecutableLauncher({
     ...options, input: undefined, logFile: undefined, timeoutMs: 30_000,
   }),
   materialize: async (packageSpec, executable, options = {}) => {
-    const result = await runNpmExecCapture(
-      packageSpec,
-      npmExecutableResolverCommand(),
-      npmExecutableResolverArgs(executable),
-      options,
-    );
+    if (process.platform === 'win32') {
+      return prepareWindowsPackageExecutable({
+        packageSpec, executable, cacheDir: options.npmCacheDir || NPM_CACHE_DIR, registry: NPM_REGISTRY,
+        env: options.env || process.env, runNpm: args => runNpmCapture(args, executable, options),
+      });
+    }
+    const args = npmExecArgs(packageSpec, process.execPath, npmExecutableResolverArgs(executable), options.npmCacheDir);
+    const result = await runNpmCapture(args, process.execPath, options);
     return parseResolvedPackageExecutable(result.stdout, executable);
   },
 });

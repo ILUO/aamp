@@ -49,7 +49,7 @@ export function isMissingCachedModule(error, cacheDir, platform = process.platfo
     const target = canonicalCachePath(value, platform)
     if (!root || !target) return false
     const relative = paths.relative(root, target).replaceAll('\\', '/')
-    return /^(?:_npx|_aamp-recovery-v1)\//.test(relative)
+    return /^(?:_npx|_aamp-recovery-v1)\//.test(relative) || (platform === 'win32' && relative.startsWith('_winpkg/'))
   }
   if (paths.isAbsolute(missing)) return owned(missing)
   // A bare missing dependency must have an importer inside our managed cache.
@@ -137,16 +137,9 @@ process.stderr.write('unable to resolve npm executable shim: ' + executable + '\
 process.exit(78)
 `
 
-// npm treats its executable as shell command text on Windows. Preserve the
-// absolute Node path so spaces cannot split it or select a package-local node.
-export function npmExecutableResolverCommand({ platform = process.platform, execPath = process.execPath } = {}) {
-  return platform === 'win32' ? '""' + execPath + '""' : execPath
-}
-
 export function npmExecutableResolverArgs(executable, { platform = process.platform } = {}) {
-  // npm exec crosses cmd.exe on Windows, where a multiline --eval argument is
-  // truncated even when npm exits successfully. Keep the fixed module in one
-  // base64 data URL; the requested executable remains a separate argument.
+  // Keep the Windows PATH probe on a single line. Package installation and
+  // launch use the declared Node entry directly on Windows.
   const source = platform === 'win32'
     ? `import('data:text/javascript;base64,${Buffer.from(RESOLVE_EXECUTABLE_SOURCE, 'utf8').toString('base64')}')`
     : RESOLVE_EXECUTABLE_SOURCE
@@ -157,7 +150,7 @@ function validatePreparedExecutable(value, executable = value?.executable) {
   if (!value || typeof value !== 'object') {
     throw new Error(`${executable || 'package'} resolved an invalid npm executable descriptor`)
   }
-  if (value.executable !== executable || !['direct', 'cmd'].includes(value.kind)) {
+  if (value.executable !== executable || !['direct', 'cmd', 'node'].includes(value.kind)) {
     throw new Error(`${executable} resolved an invalid npm executable descriptor`)
   }
   if (typeof value.command !== 'string' || !value.command) {
@@ -344,6 +337,7 @@ export function createPackageExecutableLauncher({
     if (platform !== 'win32') {
       throw new Error(`${descriptor.executable} resolved a Windows command shim on ${platform}`)
     }
+    if (descriptor.kind === 'node') return spawnProcess(process.execPath, [descriptor.command, ...args], options)
     const commandShell = Object.entries(options.env)
       .find(([key]) => key.toLowerCase() === 'comspec')?.[1] || 'cmd.exe'
     const script = [

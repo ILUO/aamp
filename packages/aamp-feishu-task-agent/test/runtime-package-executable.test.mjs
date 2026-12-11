@@ -6,11 +6,11 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
 import { execFile } from 'node:child_process'
+import { prepareWindowsPackageExecutable } from '../bin/windows-package-executable.mjs'
 import { createHash } from 'node:crypto'
 import {
   createPackageExecutableLauncher,
   npmExecutableResolverArgs,
-  npmExecutableResolverCommand,
   parseResolvedPackageExecutable,
   isMissingCachedModule,
   prepareRuntimeExecutableEnvironment,
@@ -31,7 +31,7 @@ test('damaged default and legacy recovery caches rebuild once in a fresh directo
   const broken=new Map()
   for(const dir of [cacheDir,legacy]) {
    const descriptor=await npmMaterialize(spec,'fixture-double-bridge',dir)
-   const binDir=path.dirname(descriptor.command)
+   const binDir=packageBinDirectory(descriptor)
    await fsp.unlink(path.join(binDir,'..','fixture-double-bridge','bin','run.mjs'))
    broken.set(dir,descriptor)
   }
@@ -42,21 +42,21 @@ test('damaged default and legacy recovery caches rebuild once in a fresh directo
     if(broken.has(dir)) {
      const env={...process.env}
      for(const key of Object.keys(env))if(key.toLowerCase()==='path')delete env[key]
-     env[process.platform==='win32'?'Path':'PATH']=path.dirname(broken.get(dir).command)
+     env[process.platform==='win32'?'Path':'PATH']=packageBinDirectory(broken.get(dir))
      const {stdout}=await execFileAsync(process.execPath,npmExecutableResolverArgs(e),{env,timeout:10000})
      return parseResolvedPackageExecutable(stdout,e)
     }
     builds++;return npmMaterialize(s,e,dir)
    },
    validate:async descriptor=>{
-    const entry=path.join(path.dirname(descriptor.command),'..','fixture-double-bridge','bin','run.mjs')
+    const entry=path.join(packageBinDirectory(descriptor),'..','fixture-double-bridge','bin','run.mjs')
     assert.equal((await execFileAsync(process.execPath,[entry],{timeout:10000})).stdout.trim(),'healthy')
    },
   })
   const result=await launcher.resolve(spec,'fixture-double-bridge')
   assert.equal(builds,1)
   for(const descriptor of broken.values())assert.notEqual(result.command,descriptor.command)
-  for(const descriptor of broken.values())assert.ok(await fsp.stat(path.join(path.dirname(descriptor.command),'..','fixture-double-bridge','package.json')))
+  for(const descriptor of broken.values())assert.ok(await fsp.stat(path.join(packageBinDirectory(descriptor),'..','fixture-double-bridge','package.json')))
  } finally {await fsp.rm(root,{recursive:true,force:true})}
 })
 
@@ -121,7 +121,7 @@ test('damaged npm cache is recovered once without deleting old files, and recove
     const packed = JSON.parse((await npmRun(['pack', '--json', '--pack-destination', root, pkg], { timeout: 15_000 })).stdout)
     const spec = path.join(root, packed[0].filename)
     const initial = await npmMaterialize(spec, 'fixture-recovery-bridge', cacheDir)
-    const binDir = path.dirname(initial.command)
+    const binDir = packageBinDirectory(initial)
     for (const file of await fsp.readdir(binDir)) await fsp.unlink(path.join(binDir, file))
     const entry = path.join(binDir, '..', 'fixture-recovery-bridge', 'bin', 'run.mjs')
     await fsp.unlink(entry)
@@ -148,7 +148,7 @@ test('damaged npm cache is recovered once without deleting old files, and recove
     const result = await collectOutput(launcher.launchPrepared({ preparedExecutable: descriptor, spawnOptions: { stdio: ['ignore', 'pipe', 'pipe'] } }))()
     assert.equal(result.code, 0, result.stderr)
     assert.equal(result.stdout.trim(), 'recovered')
-    assert.notEqual(path.dirname(descriptor.command), binDir)
+    assert.notEqual(packageBinDirectory(descriptor), binDir)
     assert.equal(await fsp.readFile(path.join(binDir, '..', 'fixture-recovery-bridge', 'package.json'), 'utf8').then(() => true), true)
     assert.equal(notices.length, 1)
     const again = await makeLauncher().resolve(spec, 'fixture-recovery-bridge')
@@ -205,9 +205,9 @@ test('retained executable with a missing dependency recovers before it is return
     const packed = JSON.parse((await npmRun(['pack', '--json', '--pack-destination', root, pkg], { timeout: 15_000 })).stdout)
     const spec = path.join(root, packed[0].filename)
     const initial = await npmMaterialize(spec, 'fixture-dependency-bridge', cacheDir)
-    await fsp.unlink(path.join(path.dirname(initial.command), '..', 'fixture-dependency-bridge', 'bin', 'dependency.mjs'))
+    await fsp.unlink(path.join(packageBinDirectory(initial), '..', 'fixture-dependency-bridge', 'bin', 'dependency.mjs'))
     const probe = async descriptor => {
-      const entry = path.join(path.dirname(descriptor.command), '..', 'fixture-dependency-bridge', 'bin', 'run.mjs')
+      const entry = path.join(packageBinDirectory(descriptor), '..', 'fixture-dependency-bridge', 'bin', 'run.mjs')
       return execFileAsync(process.execPath, [entry, '--help'], { timeout: 10_000 })
     }
     await assert.rejects(probe(initial), /ERR_MODULE_NOT_FOUND/)
@@ -307,11 +307,21 @@ async function npmRun(args, options = {}) {
   return execFileAsync(npm.command, [...npm.argsPrefix, ...args], options)
 }
 
+function packageBinDirectory(descriptor) {
+  return descriptor.kind === 'node'
+    ? descriptor.pathValue.split(path.delimiter).find(directory => path.basename(directory) === '.bin')
+    : path.dirname(descriptor.command)
+}
+
 async function npmMaterialize(packageSpec, executable, cacheDir, environment = process.env) {
+  if (process.platform === 'win32') return prepareWindowsPackageExecutable({
+    packageSpec, executable, cacheDir, registry: 'https://registry.npmjs.org/', env: environment,
+    runNpm: args => npmRun(args, {env: {...environment, npm_config_offline: 'true'}, timeout: 30_000}),
+  })
   const { stdout } = await npmRun([
     'exec', '--yes', '--offline', '--cache', cacheDir,
     '--package', packageSpec, '--',
-    npmExecutableResolverCommand(), ...npmExecutableResolverArgs(executable),
+    process.execPath, ...npmExecutableResolverArgs(executable),
   ], {
     env: { ...environment, npm_config_offline: 'true' },
     timeout: 15_000,
@@ -926,8 +936,8 @@ test('controller resolver resists a package-local node bin and managed cleanup r
 })
 
 
-test('native Windows npm package shim preserves argv stdin and exit code', {skip: process.platform !== 'win32' && 'requires native Windows cmd.exe'}, async () => {
-  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'aamp-windows-argv-'))
+test('Windows installs and launches a package bin with spaces in paths, retaining argv, stdin and exit code', {skip: process.platform !== 'win32' && 'requires native Windows npm'}, async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'aamp windows argv-'))
   try {
     const pkg = path.join(root, '中文 package')
     await fsp.mkdir(pkg, {recursive:true})
@@ -935,7 +945,25 @@ test('native Windows npm package shim preserves argv stdin and exit code', {skip
     await fsp.copyFile(new URL('./fixtures/windows-argv.mjs',import.meta.url),path.join(pkg,'argv.mjs'))
     const packed = JSON.parse((await npmRun(['pack','--json','--pack-destination',root,pkg],{timeout:30000})).stdout)
     const packageSpec=path.join(root,packed[0].filename)
-    const launcher=createPackageExecutableLauncher({materialize:(spec,bin)=>npmMaterialize(spec,bin,path.join(root,'cache'))})
+    const cacheDir = path.join(root, 'package cache')
+    let installs = 0
+    const makeLauncher = () => createPackageExecutableLauncher({
+      cacheDir,
+      materialize: (spec, bin, options) => prepareWindowsPackageExecutable({
+        packageSpec: spec, executable: bin, cacheDir: options.npmCacheDir || cacheDir,
+        registry: 'https://registry.npmjs.org/', env: process.env,
+        runNpm: args => {
+          installs++
+          return npmRun(args, {env: {...process.env, npm_config_offline: 'true'}, timeout: 30_000})
+        },
+      }),
+    })
+    const launcher = makeLauncher()
+    const descriptor = await launcher.resolve(packageSpec, 'argv-fixture')
+    assert.equal(descriptor.kind, 'node')
+    assert.equal(path.basename(descriptor.command), 'argv.mjs')
+    assert.equal((await makeLauncher().resolve(packageSpec, 'argv-fixture')).command, descriptor.command)
+    assert.equal(installs, 1)
     const args=['中文 空格','a&b','(item)','x%PATH%','a!b',"a'b",'a"b','C:\\space dir\\']
     const child=await launcher.launch({packageSpec,executable:'argv-fixture',args,spawnOptions:{stdio:['pipe','pipe','pipe']}})
     const output=collectOutput(child)
@@ -943,5 +971,12 @@ test('native Windows npm package shim preserves argv stdin and exit code', {skip
     const result=await output()
     assert.equal(result.code,7,result.stderr)
     assert.deepEqual(JSON.parse(result.stdout),{args,input:'中文\r\nsecond line'})
+    // Repacking the same local version must pick up the replacement artifact.
+    await fsp.appendFile(path.join(pkg, 'argv.mjs'), '\n// rebuilt\n')
+    await npmRun(['pack', '--json', '--pack-destination', root, pkg], {timeout: 30_000})
+    const rebuilt = await makeLauncher().resolve(packageSpec, 'argv-fixture')
+    assert.notEqual(rebuilt.command, descriptor.command)
+    assert.match(await fsp.readFile(rebuilt.command, 'utf8'), /rebuilt/)
+    assert.equal(installs, 2)
   } finally {await fsp.rm(root,{recursive:true,force:true})}
 })
